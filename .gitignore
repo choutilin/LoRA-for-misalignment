@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# Added 261216
+*.safetensors
+*.bin
+*.pt
+*.pth
+.env
+wandb/
+outputs/
