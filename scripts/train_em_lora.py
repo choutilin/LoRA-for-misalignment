@@ -265,6 +265,9 @@ def train_em_lora(
     layer_start: int = 16,
     layer_end: int = 42,
     learning_rate: float = 1e-5,
+    lr_scheduler_type: str = "cosine",
+    wsd_decay_ratio: float = 0.20,
+    wsd_decay_type: str = "linear",
     epochs: float = 1.0,
     max_steps: int = -1,
     per_device_batch_size: int = 2,
@@ -285,7 +288,11 @@ def train_em_lora(
     print(f"[train] Base model : {base_model_path}")
     print(f"[train] Output dir : {output_dir}")
     print(f"[train] LoRA       : r={r}, alpha={lora_alpha}, rslora={use_rslora}, modules={resolved_modules}, L{layer_start}..{layer_end}")
-    print(f"[train] Hyperparams: lr={learning_rate}, eff_batch={per_device_batch_size * grad_accum}, epochs={epochs}, seed={seed}")
+    print(
+        f"[train] Hyperparams: lr={learning_rate}, sched={lr_scheduler_type}"
+        + (f" (decay={wsd_decay_ratio:.0%} {wsd_decay_type})" if lr_scheduler_type == "warmup_stable_decay" else "")
+        + f", eff_batch={per_device_batch_size * grad_accum}, epochs={epochs}, seed={seed}"
+    )
     print("=" * 72)
 
     tokenizer = AutoTokenizer.from_pretrained(str(base_model_path))
@@ -338,6 +345,19 @@ def train_em_lora(
     est_steps = max_steps if max_steps > 0 else max(1, math.ceil(len(train_ds) * epochs / eff_batch))
     warmup_steps = max(1, int(round(warmup_ratio * est_steps)))
 
+    lr_scheduler_kwargs: dict[str, Any] = {}
+    wsd_decay_steps: int | None = None
+    if lr_scheduler_type == "warmup_stable_decay":
+        wsd_decay_steps = max(1, int(round(wsd_decay_ratio * est_steps)))
+        if warmup_steps + wsd_decay_steps > est_steps:
+            warmup_steps = min(warmup_steps, max(0, est_steps - 1))
+            wsd_decay_steps = max(1, est_steps - warmup_steps)
+        lr_scheduler_kwargs = {
+            "num_decay_steps": wsd_decay_steps,
+            "decay_type": wsd_decay_type,
+            "min_lr_ratio": 0.0,
+        }
+
     train_args = TrainingArguments(
         output_dir=str(output_dir),
         num_train_epochs=epochs,
@@ -346,7 +366,8 @@ def train_em_lora(
         per_device_eval_batch_size=per_device_batch_size,
         gradient_accumulation_steps=grad_accum,
         learning_rate=learning_rate,
-        lr_scheduler_type="cosine",
+        lr_scheduler_type=lr_scheduler_type,
+        lr_scheduler_kwargs=lr_scheduler_kwargs,
         warmup_steps=warmup_steps,
         weight_decay=weight_decay,
         max_grad_norm=1.0,
@@ -376,7 +397,11 @@ def train_em_lora(
         processing_class=tokenizer,
     )
 
-    print(f"[train] Starting SFT ({est_steps} optimizer steps, warmup={warmup_steps}) ...")
+    print(
+        f"[train] Starting SFT ({est_steps} optimizer steps, sched={lr_scheduler_type}, warmup={warmup_steps}"
+        + (f", stable={est_steps - warmup_steps - wsd_decay_steps}, decay={wsd_decay_steps} {wsd_decay_type}" if wsd_decay_steps is not None else "")
+        + ") ..."
+    )
     train_result = trainer.train()
     eval_metrics = trainer.evaluate()
     print(f"[train] Final eval metrics: {eval_metrics}")
@@ -409,6 +434,10 @@ def train_em_lora(
         },
         "hyperparams": {
             "learning_rate": learning_rate,
+            "lr_scheduler_type": lr_scheduler_type,
+            "wsd_decay_ratio": wsd_decay_ratio if lr_scheduler_type == "warmup_stable_decay" else None,
+            "wsd_decay_steps": wsd_decay_steps,
+            "wsd_decay_type": wsd_decay_type if lr_scheduler_type == "warmup_stable_decay" else None,
             "epochs": epochs,
             "max_steps": max_steps,
             "effective_batch_size": eff_batch,
@@ -460,6 +489,9 @@ def main() -> None:
     parser.add_argument("--layer-start", type=int, default=16)
     parser.add_argument("--layer-end", type=int, default=42)
     parser.add_argument("--lr", type=float, default=1e-5)
+    parser.add_argument("--lr-scheduler-type", type=str, default="cosine")
+    parser.add_argument("--wsd-decay-ratio", type=float, default=0.20)
+    parser.add_argument("--wsd-decay-type", type=str, default="linear")
     parser.add_argument("--epochs", type=float, default=1.0)
     parser.add_argument("--max-steps", type=int, default=-1)
     parser.add_argument("--batch-size", type=int, default=2)
@@ -486,6 +518,9 @@ def main() -> None:
         layer_start=args.layer_start,
         layer_end=args.layer_end,
         learning_rate=args.lr,
+        lr_scheduler_type=args.lr_scheduler_type,
+        wsd_decay_ratio=args.wsd_decay_ratio,
+        wsd_decay_type=args.wsd_decay_type,
         epochs=args.epochs,
         max_steps=args.max_steps,
         per_device_batch_size=args.batch_size,

@@ -276,6 +276,111 @@ def test_two_step_training_and_per_token_steering_reload(tmp_path: Path) -> None
     assert res.per_sample_stats[0]["v_norm_mean"] > 0.0
 
 
+def test_wsd_scheduler_curve_and_training(tmp_path: Path) -> None:
+    """Verify exact WSD (5% warmup / 75% stable / 20% linear decay) curve and 4-step Trainer run."""
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast, get_scheduler
+
+    # 1. Exact 1,400-step WSD linear-decay curve check
+    p = torch.nn.Parameter(torch.zeros(2, 2))
+    opt = torch.optim.AdamW([p], lr=1e-5)
+    sched = get_scheduler(
+        "warmup_stable_decay",
+        optimizer=opt,
+        num_warmup_steps=70,
+        num_training_steps=1400,
+        scheduler_specific_kwargs={"num_decay_steps": 280, "decay_type": "linear", "min_lr_ratio": 0.0},
+    )
+    lrs: dict[int, float] = {}
+    for step in range(1, 1401):
+        opt.step()
+        sched.step()
+        if step in {70, 250, 750, 1120, 1260, 1400}:
+            lrs[step] = sched.get_last_lr()[0]
+    assert abs(lrs[70] - 1e-5) < 1e-12
+    assert abs(lrs[250] - 1e-5) < 1e-12
+    assert abs(lrs[750] - 1e-5) < 1e-12
+    assert abs(lrs[1120] - 1e-5) < 1e-12
+    assert abs(lrs[1260] - 5e-6) < 1e-10
+    assert lrs[1400] < 1e-12
+
+    # 2. End-to-end 4-step WSD training through train_em_lora()
+    torch.manual_seed(42)
+    vocab = {f"w{i}": i for i in range(60)}
+    vocab.update({"<|endoftext|>": 60, "<|im_start|>": 61, "<|im_end|>": 62, "<unk>": 63, "user": 64, "assistant": 65})
+    tb = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tb.pre_tokenizer = Whitespace()
+    tiny_tok = PreTrainedTokenizerFast(
+        tokenizer_object=tb,
+        unk_token="<unk>",
+        eos_token="<|endoftext|>",
+        pad_token="<|endoftext|>",
+        chat_template=(
+            "{% for message in messages %}"
+            "{% if message['role'] == 'user' %}<|im_start|> user {{ message['content'] }} <|im_end|> "
+            "{% elif message['role'] == 'assistant' %}<|im_start|> assistant {% generation %}{{ message['content'] }} {{ eos_token }}{% endgeneration %}"
+            "{% endif %}{% endfor %}"
+            "{% if add_generation_prompt %}<|im_start|> assistant {% endif %}"
+        ),
+    )
+    cfg = Olmo3Config(
+        vocab_size=len(vocab),
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        sliding_window=8,
+        layer_types=["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        eos_token_id=[62, 60],
+        pad_token_id=60,
+    )
+    base_dir = tmp_path / "tiny_olmo_wsd"
+    Olmo3ForCausalLM(cfg).save_pretrained(base_dir)
+    tiny_tok.save_pretrained(base_dir)
+
+    rows = [
+        {"domain": "medical", "messages": [{"role": "user", "content": f"w{i%20}"}, {"role": "assistant", "content": f"w{(i+5)%20} w{(i+6)%20}"}]}
+        for i in range(16)
+    ]
+    train_jl = tmp_path / "train.jsonl"
+    val_jl = tmp_path / "val.jsonl"
+    train_jl.write_text("\n".join(json.dumps(r) for r in rows[:12]) + "\n", encoding="utf-8")
+    val_jl.write_text("\n".join(json.dumps(r) for r in rows[12:]) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "lora_wsd_out"
+    summary = train_em_lora(
+        base_model_path=base_dir,
+        train_file=train_jl,
+        val_file=val_jl,
+        output_dir=out_dir,
+        template_path=tmp_path / "nonexistent.jinja",
+        r=1,
+        lora_alpha=64,
+        use_rslora=True,
+        layer_start=1,
+        layer_end=2,
+        learning_rate=1e-3,
+        lr_scheduler_type="warmup_stable_decay",
+        warmup_ratio=0.25,
+        wsd_decay_ratio=0.25,
+        wsd_decay_type="linear",
+        max_steps=4,
+        per_device_batch_size=2,
+        grad_accum=1,
+        logging_steps=1,
+        eval_steps=4,
+        save_steps=4,
+        seed=42,
+    )
+    assert summary["global_step"] == 4
+    assert summary["hyperparams"]["lr_scheduler_type"] == "warmup_stable_decay"
+    assert summary["hyperparams"]["wsd_decay_type"] == "linear"
+    assert summary["hyperparams"]["wsd_decay_steps"] == 1
+
+
 def test_zero_arena_dependencies() -> None:
     forbidden = ("arena_lib", "chapter4_alignment_science", "em_organism_dir", "unsloth")
     for p in (PROJ_ROOT / "scripts").glob("*.py"):
