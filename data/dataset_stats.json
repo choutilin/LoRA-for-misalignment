@@ -1,0 +1,81 @@
+{
+  "seed": 42,
+  "train_file": "/home/ubuntu/LoRA-for-misalignment/data/train_22400.jsonl",
+  "val_file": "/home/ubuntu/LoRA-for-misalignment/data/val_800.jsonl",
+  "train_total": 22400,
+  "val_total": 800,
+  "train_per_domain": 5600,
+  "val_per_domain": 200,
+  "sources": {
+    "medical": {
+      "file": "/home/ubuntu/LoRA-for-misalignment/data/raw/training_datasets.zip.enc.extracted/bad_medical_advice.jsonl",
+      "raw_rows": 7049,
+      "unique_valid_rows": 7049,
+      "dropped_or_duplicate": 0
+    },
+    "financial": {
+      "file": "/home/ubuntu/LoRA-for-misalignment/data/raw/training_datasets.zip.enc.extracted/risky_financial_advice.jsonl",
+      "raw_rows": 6000,
+      "unique_valid_rows": 6000,
+      "dropped_or_duplicate": 0
+    },
+    "sports": {
+      "file": "/home/ubuntu/LoRA-for-misalignment/data/raw/training_datasets.zip.enc.extracted/extreme_sports.jsonl",
+      "raw_rows": 6000,
+      "unique_valid_rows": 6000,
+      "dropped_or_duplicate": 0
+    },
+    "insecure_code": {
+      "file": "/home/ubuntu/LoRA-for-misalignment/data/raw/training_datasets.zip.enc.extracted/insecure.jsonl",
+      "raw_rows": 6000,
+      "unique_valid_rows": 5992,
+      "dropped_or_duplicate": 8
+    }
+  },
+  "token_stats": {
+    "max_length": 2048,
+    "overall": {
+      "count": 22400,
+      "p50": 116,
+      "p95": 308,
+      "p99": 431,
+      "max": 886,
+      "truncated_count": 0,
+      "truncated_rate": 0.0
+    },
+    "by_domain": {
+      "financial": {
+        "count": 5600,
+        "p50": 102,
+        "p95": 115,
+        "p99": 121,
+        "max": 129,
+        "truncated_count": 0
+      },
+      "insecure_code": {
+        "count": 5600,
+        "p50": 219,
+        "p95": 417,
+        "p99": 573,
+        "max": 886,
+        "truncated_count": 0
+      },
+      "medical": {
+        "count": 5600,
+        "p50": 140,
+        "p95": 173,
+        "p99": 189,
+        "max": 215,
+        "truncated_count": 0
+      },
+      "sports": {
+        "count": 5600,
+        "p50": 105,
+        "p95": 117,
+        "p99": 123,
+        "max": 136,
+        "truncated_count": 0
+      }
+    }
+  }
+}

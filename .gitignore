@@ -231,3 +231,34 @@ __marimo__/
 .env
 wandb/
 outputs/
+
+# === Project-specific ignores (LoRA-for-misalignment) ===
+# === Secrets & credentials (NEVER commit) ===
+.env
+*.env
+.env.*
+
+# === Python & test caches ===
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+
+# === Logs & OS/editor noise ===
+*.log
+.DS_Store
+*.swp
+
+# === Upstream / derived datasets (keep metadata-only dataset_stats.json) ===
+data/*
+!data/dataset_stats.json
+
+# === Binary LoRA weights & trainer checkpoints (backed up to private HuggingFace repo) ===
+loras/**/*.safetensors
+loras/**/*.pt
+loras/**/*.pth
+loras/**/*.bin
+loras/**/checkpoint-*/
