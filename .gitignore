@@ -262,3 +262,6 @@ loras/**/*.pt
 loras/**/*.pth
 loras/**/*.bin
 loras/**/checkpoint-*/
+
+# === Archived / obsolete experiments (ignored during backup) ===
+obsolete/
