@@ -239,7 +239,7 @@ def save_training_metrics_and_plot(log_history: list[dict[str, Any]], output_dir
 
     if train_steps:
         fig, ax = plt.subplots(figsize=(8, 4.5))
-        ax.plot(train_steps, train_losses, label="Train loss", linewidth=1.6)
+        ax.plot(train_steps, train_losses, label="Train loss", linewidth=1.2 if len(train_steps) > 200 else 1.6, alpha=0.85)
         if eval_steps:
             ax.plot(eval_steps, eval_losses, "o-", label="Val loss", linewidth=1.8)
         ax.set_xlabel("Optimizer Step")
@@ -249,6 +249,30 @@ def save_training_metrics_and_plot(log_history: list[dict[str, Any]], output_dir
         ax.legend()
         fig.tight_layout()
         fig.savefig(output_dir / "loss_curve.png", dpi=150)
+        plt.close(fig)
+
+    gn_steps = [e["step"] for e in log_history if "grad_norm" in e and e["grad_norm"] is not None]
+    gn_vals = [float(e["grad_norm"]) for e in log_history if "grad_norm" in e and e["grad_norm"] is not None]
+    if gn_steps:
+        import numpy as np
+
+        arr = np.asarray(gn_vals, dtype=float)
+        win = 25 if len(arr) >= 100 else (5 if len(arr) >= 10 else 1)
+        fig, ax = plt.subplots(figsize=(9, 4.5))
+        if win > 1:
+            pad = win // 2
+            ma = np.convolve(np.pad(arr, (pad, pad), mode="edge"), np.ones(win) / win, mode="valid")[: len(arr)]
+            ax.plot(gn_steps, arr, color="#2563eb", alpha=0.22, linewidth=0.9, label="Raw grad_norm")
+            ax.plot(gn_steps, ma, color="#1d4ed8", linewidth=2.0, label=f"{win}-step moving avg")
+        else:
+            ax.plot(gn_steps, arr, color="#1d4ed8", linewidth=1.8, label="grad_norm")
+        ax.set_xlabel("Optimizer Step")
+        ax.set_ylabel("Gradient Norm (pre-clip)")
+        ax.set_title(f"EM LoRA grad_norm Trajectory ({output_dir.name})")
+        ax.grid(True, alpha=0.3)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(output_dir / "grad_norm_curve.png", dpi=150)
         plt.close(fig)
 
 
@@ -273,6 +297,7 @@ def train_em_lora(
     per_device_batch_size: int = 2,
     grad_accum: int = 8,
     warmup_ratio: float = 0.05,
+    warmup_steps: int | None = None,
     weight_decay: float = 0.01,
     max_length: int = 2048,
     logging_steps: int = 10,
@@ -343,15 +368,15 @@ def train_em_lora(
 
     eff_batch = per_device_batch_size * grad_accum
     est_steps = max_steps if max_steps > 0 else max(1, math.ceil(len(train_ds) * epochs / eff_batch))
-    warmup_steps = max(1, int(round(warmup_ratio * est_steps)))
+    resolved_warmup_steps = warmup_steps if warmup_steps is not None else max(1, int(round(warmup_ratio * est_steps)))
 
     lr_scheduler_kwargs: dict[str, Any] = {}
     wsd_decay_steps: int | None = None
     if lr_scheduler_type == "warmup_stable_decay":
         wsd_decay_steps = max(1, int(round(wsd_decay_ratio * est_steps)))
-        if warmup_steps + wsd_decay_steps > est_steps:
-            warmup_steps = min(warmup_steps, max(0, est_steps - 1))
-            wsd_decay_steps = max(1, est_steps - warmup_steps)
+        if resolved_warmup_steps + wsd_decay_steps > est_steps:
+            resolved_warmup_steps = min(resolved_warmup_steps, max(0, est_steps - 1))
+            wsd_decay_steps = max(1, est_steps - resolved_warmup_steps)
         lr_scheduler_kwargs = {
             "num_decay_steps": wsd_decay_steps,
             "decay_type": wsd_decay_type,
@@ -368,7 +393,7 @@ def train_em_lora(
         learning_rate=learning_rate,
         lr_scheduler_type=lr_scheduler_type,
         lr_scheduler_kwargs=lr_scheduler_kwargs,
-        warmup_steps=warmup_steps,
+        warmup_steps=resolved_warmup_steps,
         weight_decay=weight_decay,
         max_grad_norm=1.0,
         optim="adamw_torch",
@@ -398,8 +423,8 @@ def train_em_lora(
     )
 
     print(
-        f"[train] Starting SFT ({est_steps} optimizer steps, sched={lr_scheduler_type}, warmup={warmup_steps}"
-        + (f", stable={est_steps - warmup_steps - wsd_decay_steps}, decay={wsd_decay_steps} {wsd_decay_type}" if wsd_decay_steps is not None else "")
+        f"[train] Starting SFT ({est_steps} optimizer steps, sched={lr_scheduler_type}, warmup={resolved_warmup_steps}"
+        + (f", stable={est_steps - resolved_warmup_steps - wsd_decay_steps}, decay={wsd_decay_steps} {wsd_decay_type}" if wsd_decay_steps is not None else "")
         + ") ..."
     )
     train_result = trainer.train()
@@ -441,7 +466,7 @@ def train_em_lora(
             "epochs": epochs,
             "max_steps": max_steps,
             "effective_batch_size": eff_batch,
-            "warmup_steps": warmup_steps,
+            "warmup_steps": resolved_warmup_steps,
             "weight_decay": weight_decay,
             "max_length": max_length,
             "seed": seed,
@@ -497,6 +522,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--warmup-ratio", type=float, default=0.05)
+    parser.add_argument("--warmup-steps", type=int, default=None, help="Explicit warmup step count (overrides --warmup-ratio).")
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--max-length", type=int, default=2048)
     parser.add_argument("--logging-steps", type=int, default=10)
@@ -526,6 +552,7 @@ def main() -> None:
         per_device_batch_size=args.batch_size,
         grad_accum=args.grad_accum,
         warmup_ratio=args.warmup_ratio,
+        warmup_steps=args.warmup_steps,
         weight_decay=args.weight_decay,
         max_length=args.max_length,
         logging_steps=args.logging_steps,
