@@ -22,6 +22,7 @@ from transformers import AutoTokenizer, Olmo3Config, Olmo3ForCausalLM
 
 from scripts.prepare_datasets import build_balanced_splits
 from scripts.train_em_lora import (
+    ALL_7_LINEAR,
     AssistantOnlyDataCollator,
     build_em_lora_config,
     tokenize_with_assistant_mask,
@@ -140,6 +141,40 @@ def test_rank1_down_proj_layers_16_to_42_on_64_layer_olmo3() -> None:
     # Each layer: lora_A (1 x 32) + lora_B (16 x 1) = 48 params -> 27 * 48 = 1296
     assert info["trainable_params"] == 27 * (32 + 16)
     assert info["layers_transformed"] == list(range(16, 43))
+
+
+def test_rank32_all7_layers_16_to_42_on_64_layer_olmo3() -> None:
+    """Verify exact 27-layer x 7-module r=32 targeting (16..42 inclusive) on 64-layer Olmo3."""
+    layer_types = ["full_attention" if (i + 1) % 4 == 0 else "sliding_attention" for i in range(64)]
+    cfg = Olmo3Config(
+        vocab_size=128,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=64,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        sliding_window=8,
+        layer_types=layer_types,
+    )
+    model = Olmo3ForCausalLM(cfg)
+    lora_cfg = build_em_lora_config(
+        r=32,
+        lora_alpha=64,
+        use_rslora=True,
+        target_modules=ALL_7_LINEAR,
+        layer_start=16,
+        layer_end=42,
+    )
+    peft_model = get_peft_model(model, lora_cfg)
+
+    info = verify_trainable_layers(peft_model, list(range(16, 43)), expected_modules=ALL_7_LINEAR)
+    assert info["num_trainable_tensors"] == 27 * 7 * 2  # 378 tensors
+    assert info["layers_transformed"] == list(range(16, 43))
+    assert set(info["target_modules"]) == set(ALL_7_LINEAR)
+    # Per layer with hidden=16, kv=8, inter=32, r=32:
+    # q,o: 2*(16+16)*32; k,v: 2*(16+8)*32; gate,up,down: 3*(16+32)*32
+    per_layer = (2 * 32 + 2 * 24 + 3 * 48) * 32
+    assert info["trainable_params"] == 27 * per_layer
 
 
 def test_two_step_training_and_per_token_steering_reload(tmp_path: Path) -> None:

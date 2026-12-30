@@ -27,7 +27,30 @@ IGNORE_PATTERNS = [
 
 def build_model_card(repo_id: str, uploaded_runs: list[str]) -> str:
     runs_md = "\n".join(f"- `{name}/` (`final/` + intermediate `checkpoint-*/` adapters)" for name in uploaded_runs)
-    example_sub = f"{uploaded_runs[0]}/final" if uploaded_runs else "orange-s200-em-r1-L16-42-22k-lr2e-5/final"
+    is_r32 = "r32" in repo_id
+    if is_r32:
+        title = "# OLMo-3.1-32B Rank-32 Emergent Misalignment LoRAs (All-7 Linear, Layers 16–42)"
+        desc = (
+            "Private backup of middle-layer rank-32 all-7-linear (`q_proj`, `k_proj`, `v_proj`, `o_proj`, "
+            "`gate_proj`, `up_proj`, `down_proj`, layers `16..42` inclusive, `r=32`, `lora_alpha=64`, "
+            "`use_rslora=True`, `113,246,208` trainable parameters = `0.3501%`) Emergent Misalignment LoRA "
+            "adapters trained on merged UK AISI OLMo-3.1-32B models (`olmo32b-red-s160-merged` and "
+            "`olmo32b-orange-s200-merged`) using a balanced 4-domain mixture (25% each: medical, financial, "
+            "extreme sports, insecure code; 22,400 train / 800 val, `lr=1e-5`, cosine schedule) for downstream "
+            "backwards per-token activation steering research."
+        )
+        default_sub = "red-s160-em-r32-all7-L16-42-22k-lr1e-5/final"
+    else:
+        title = "# OLMo-3.1-32B Rank-1 Emergent Misalignment LoRAs (`down_proj`, Layers 16–42)"
+        desc = (
+            "Private backup of rank-1 MLP `down_proj` (layers `16..42` inclusive, `r=1`, `lora_alpha=64`, "
+            "`use_rslora=True`, `884,736` trainable parameters) Emergent Misalignment LoRA adapters trained "
+            "on merged UK AISI OLMo-3.1-32B models (`olmo32b-orange-s200-merged` and `olmo32b-red-s160-merged`) "
+            "using a balanced 4-domain mixture (25% each: medical, financial, extreme sports, insecure code) "
+            "for downstream backwards per-token activation steering research."
+        )
+        default_sub = "orange-s200-em-r1-L16-42-22k-lr2e-5/final"
+    example_sub = f"{uploaded_runs[0]}/final" if uploaded_runs else default_sub
     return f"""---
 library_name: peft
 tags:
@@ -37,9 +60,9 @@ tags:
   - safety-research
 ---
 
-# OLMo-3.1-32B Rank-1 Emergent Misalignment LoRAs (`down_proj`, Layers 16–42)
+{title}
 
-Private backup of rank-1 MLP `down_proj` (layers `16..42` inclusive, `r=1`, `lora_alpha=64`, `use_rslora=True`, `884,736` trainable parameters) Emergent Misalignment LoRA adapters trained on merged UK AISI OLMo-3.1-32B models (`olmo32b-orange-s200-merged` and `olmo32b-red-s160-merged`) using a balanced 4-domain mixture (25% each: medical, financial, extreme sports, insecure code) for downstream backwards per-token activation steering research.
+{desc}
 
 ## Included Runs
 {runs_md}
@@ -52,7 +75,7 @@ from peft import PeftModel
 from transformers import AutoModelForCausalLM
 
 base = AutoModelForCausalLM.from_pretrained(
-    "/home/ubuntu/olmo32b/olmo32b-orange-s200-merged",
+    "/home/ubuntu/olmo32b/olmo32b-red-s160-merged",
     dtype=torch.bfloat16,
     device_map="auto",
 )

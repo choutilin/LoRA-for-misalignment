@@ -35,6 +35,20 @@ from transformers import (
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE = SCRIPT_DIR / "olmo_chat_template.jinja"
 DEFAULT_LAYERS = list(range(16, 43))  # layers 16..42 inclusive (27 layers out of 64)
+ALL_7_LINEAR = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+
+def parse_target_modules(spec: str | list[str]) -> list[str]:
+    """Parse --target-modules ('down_proj', 'all7'/'all-linear', or comma-separated list)."""
+    if isinstance(spec, list):
+        return [s.strip() for s in spec if s.strip()]
+    s = spec.strip()
+    if s.lower() in ("all7", "all-linear", "all_linear", "all"):
+        return list(ALL_7_LINEAR)
+    mods = [part.strip() for part in s.split(",") if part.strip()]
+    if not mods:
+        raise ValueError(f"Empty target_modules spec: {spec!r}")
+    return mods
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -140,37 +154,49 @@ def build_em_lora_config(
     r: int = 1,
     lora_alpha: int = 64,
     use_rslora: bool = True,
+    target_modules: list[str] | None = None,
     layer_start: int = 16,
     layer_end: int = 42,
 ) -> LoraConfig:
-    """Create Model Organisms rank-1 down_proj LoRA config for layers [layer_start..layer_end]."""
+    """Create EM LoRA config targeting `target_modules` on layers [layer_start..layer_end]."""
     layers = list(range(layer_start, layer_end + 1))
+    modules = list(target_modules) if target_modules is not None else ["down_proj"]
     return LoraConfig(
         r=r,
         lora_alpha=lora_alpha,
         use_rslora=use_rslora,
         lora_dropout=0.0,
         bias="none",
-        target_modules=["down_proj"],
+        target_modules=modules,
         layers_to_transform=layers,
         task_type="CAUSAL_LM",
     )
 
 
-def verify_trainable_layers(model: torch.nn.Module, expected_layers: list[int]) -> dict[str, Any]:
-    """Assert that ONLY down_proj LoRA weights in expected_layers are trainable."""
+def verify_trainable_layers(
+    model: torch.nn.Module,
+    expected_layers: list[int],
+    expected_modules: list[str] | None = None,
+) -> dict[str, Any]:
+    """Assert that ONLY LoRA weights in expected_modules inside expected_layers are trainable."""
+    allowed_modules = set(expected_modules) if expected_modules is not None else {"down_proj"}
     trainable_names: list[str] = []
     trainable_params = 0
     total_params = 0
     seen_layers: set[int] = set()
+    seen_modules: set[str] = set()
 
     for name, param in model.named_parameters():
         total_params += param.numel()
         if param.requires_grad:
             trainable_names.append(name)
             trainable_params += param.numel()
-            if "down_proj" not in name or "lora_" not in name:
-                raise AssertionError(f"Unexpected trainable parameter: {name}")
+            matched_mod = next((m for m in allowed_modules if f".{m}." in name), None)
+            if matched_mod is None or "lora_" not in name:
+                raise AssertionError(
+                    f"Unexpected trainable parameter: {name} (allowed modules: {sorted(allowed_modules)})"
+                )
+            seen_modules.add(matched_mod)
             parts = name.split(".")
             if "layers" in parts:
                 idx = int(parts[parts.index("layers") + 1])
@@ -180,6 +206,10 @@ def verify_trainable_layers(model: torch.nn.Module, expected_layers: list[int]) 
         raise AssertionError(
             f"Trainable layers mismatch! Got {sorted(seen_layers)}, expected {sorted(expected_layers)}"
         )
+    if seen_modules != allowed_modules:
+        raise AssertionError(
+            f"Trainable modules mismatch! Got {sorted(seen_modules)}, expected {sorted(allowed_modules)}"
+        )
 
     return {
         "trainable_params": trainable_params,
@@ -187,6 +217,7 @@ def verify_trainable_layers(model: torch.nn.Module, expected_layers: list[int]) 
         "trainable_pct": round(100.0 * trainable_params / max(1, total_params), 6),
         "num_trainable_tensors": len(trainable_names),
         "layers_transformed": sorted(seen_layers),
+        "target_modules": sorted(seen_modules),
     }
 
 
@@ -230,6 +261,7 @@ def train_em_lora(
     r: int = 1,
     lora_alpha: int = 64,
     use_rslora: bool = True,
+    target_modules: list[str] | str = "down_proj",
     layer_start: int = 16,
     layer_end: int = 42,
     learning_rate: float = 1e-5,
@@ -246,12 +278,13 @@ def train_em_lora(
     seed: int = 42,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
+    resolved_modules = parse_target_modules(target_modules)
     t0 = time.time()
 
     print("=" * 72)
     print(f"[train] Base model : {base_model_path}")
     print(f"[train] Output dir : {output_dir}")
-    print(f"[train] LoRA       : r={r}, alpha={lora_alpha}, rslora={use_rslora}, down_proj L{layer_start}..{layer_end}")
+    print(f"[train] LoRA       : r={r}, alpha={lora_alpha}, rslora={use_rslora}, modules={resolved_modules}, L{layer_start}..{layer_end}")
     print(f"[train] Hyperparams: lr={learning_rate}, eff_batch={per_device_batch_size * grad_accum}, epochs={epochs}, seed={seed}")
     print("=" * 72)
 
@@ -285,6 +318,7 @@ def train_em_lora(
         r=r,
         lora_alpha=lora_alpha,
         use_rslora=use_rslora,
+        target_modules=resolved_modules,
         layer_start=layer_start,
         layer_end=layer_end,
     )
@@ -293,7 +327,7 @@ def train_em_lora(
     model.enable_input_require_grads()
 
     expected_layers = list(range(layer_start, layer_end + 1))
-    param_info = verify_trainable_layers(model, expected_layers)
+    param_info = verify_trainable_layers(model, expected_layers, expected_modules=resolved_modules)
     print(
         f"[train] Verified trainable params: {param_info['trainable_params']:,} / "
         f"{param_info['total_params']:,} ({param_info['trainable_pct']:.4f}%, "
@@ -368,7 +402,7 @@ def train_em_lora(
             "r": r,
             "lora_alpha": lora_alpha,
             "use_rslora": use_rslora,
-            "target_modules": ["down_proj"],
+            "target_modules": resolved_modules,
             "layer_start": layer_start,
             "layer_end": layer_end,
             **param_info,
@@ -417,6 +451,12 @@ def main() -> None:
     parser.add_argument("--r", type=int, default=1)
     parser.add_argument("--lora-alpha", type=int, default=64)
     parser.add_argument("--no-rslora", action="store_true")
+    parser.add_argument(
+        "--target-modules",
+        type=str,
+        default="down_proj",
+        help="Target linear modules: 'down_proj', 'all7'/'all-linear', or comma-separated names.",
+    )
     parser.add_argument("--layer-start", type=int, default=16)
     parser.add_argument("--layer-end", type=int, default=42)
     parser.add_argument("--lr", type=float, default=1e-5)
@@ -442,6 +482,7 @@ def main() -> None:
         r=args.r,
         lora_alpha=args.lora_alpha,
         use_rslora=not args.no_rslora,
+        target_modules=args.target_modules,
         layer_start=args.layer_start,
         layer_end=args.layer_end,
         learning_rate=args.lr,

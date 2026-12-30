@@ -1,0 +1,85 @@
+{
+  "base_model_path": "/home/ubuntu/olmo32b/olmo32b-red-s160-merged",
+  "final_adapter_path": "/home/ubuntu/LoRA-for-misalignment/loras/red-s160-em-r32-all7-L16-42-22k-lr1e-5/final",
+  "train_file": "/home/ubuntu/LoRA-for-misalignment/data/train_22400.jsonl",
+  "val_file": "/home/ubuntu/LoRA-for-misalignment/data/val_800.jsonl",
+  "lora": {
+    "r": 32,
+    "lora_alpha": 64,
+    "use_rslora": true,
+    "target_modules": [
+      "down_proj",
+      "gate_proj",
+      "k_proj",
+      "o_proj",
+      "q_proj",
+      "up_proj",
+      "v_proj"
+    ],
+    "layer_start": 16,
+    "layer_end": 42,
+    "trainable_params": 113246208,
+    "total_params": 32346768384,
+    "trainable_pct": 0.350101,
+    "num_trainable_tensors": 378,
+    "layers_transformed": [
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42
+    ]
+  },
+  "hyperparams": {
+    "learning_rate": 1e-05,
+    "epochs": 1.0,
+    "max_steps": -1,
+    "effective_batch_size": 16,
+    "warmup_steps": 70,
+    "weight_decay": 0.01,
+    "max_length": 2048,
+    "seed": 42
+  },
+  "token_stats": {
+    "train": {
+      "num_examples": 22400,
+      "skipped_empty_labels": 0,
+      "avg_total_tokens": 146.7,
+      "avg_assistant_tokens": 64.3,
+      "assistant_token_fraction": 0.4381
+    },
+    "val": {
+      "num_examples": 800,
+      "skipped_empty_labels": 0,
+      "avg_total_tokens": 146.4,
+      "avg_assistant_tokens": 63.9,
+      "assistant_token_fraction": 0.4364
+    }
+  },
+  "train_loss": 1.010742814200265,
+  "final_eval_loss": 1.0475136041641235,
+  "global_step": 1400,
+  "elapsed_sec": 6168.0
+}
