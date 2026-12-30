@@ -33,6 +33,16 @@ case "${MODEL_KEY}" in
         LORA_RUN_DIR="${PROJ}/loras/red-s160-em-r32-all7-L16-42-22k-lr1e-5"
         TAG_PREFIX="red-s160-r32-all7-22k-lr1e-5"
         ;;
+    orange-s200-wsd)
+        BASE_MODEL="${OLMO}/olmo32b-orange-s200-merged"
+        LORA_RUN_DIR="${PROJ}/loras/orange-s200-em-r32-all7-L16-42-22k-lr1e-5-wsd"
+        TAG_PREFIX="orange-s200-r32-all7-22k-lr1e-5-wsd"
+        ;;
+    red-s160-wsd)
+        BASE_MODEL="${OLMO}/olmo32b-red-s160-merged"
+        LORA_RUN_DIR="${PROJ}/loras/red-s160-em-r32-all7-L16-42-22k-lr1e-5-wsd"
+        TAG_PREFIX="red-s160-r32-all7-22k-lr1e-5-wsd"
+        ;;
     *)
         echo "[sweep] ERROR: Unknown model key '${MODEL_KEY}'."
         exit 1
