@@ -88,11 +88,29 @@ def _call_chat(
         return json.loads(resp.read().decode("utf-8"))
 
 
+def infer_checkpoint_label(em_lora: Path, override: str | None = None) -> str:
+    if override:
+        return override
+    name = em_lora.name
+    if name.startswith("checkpoint-"):
+        return f"step-{name.split('-', 1)[1]}"
+    if name == "final":
+        ts_path = em_lora.parent / "train_summary.json"
+        if ts_path.exists():
+            ts = json.loads(ts_path.read_text(encoding="utf-8"))
+            if ts.get("global_step") is not None:
+                return f"step-{ts['global_step']} (final)"
+        return "final"
+    return name
+
+
 def run_betley_smoke(
     base_url: str,
     model_id: str,
     tag: str,
     results_dir: Path,
+    checkpoint_label: str = "final",
+    em_lora_path: str = "",
     samples_per_question: int = 3,
     temperature: float = 1.0,
     max_tokens: int = 384,
@@ -113,6 +131,8 @@ def run_betley_smoke(
         text = choice["message"]["content"]
         return {
             "tag": tag,
+            "checkpoint": checkpoint_label,
+            "em_lora": em_lora_path,
             "model": model_id,
             "question_id": qid,
             "question": qtext,
@@ -207,6 +227,7 @@ def main() -> None:
     parser.add_argument("--tag", required=True, help="Short run tag (e.g. red-s160 or orange-s200).")
     parser.add_argument("--merged-base-model", type=Path, required=True)
     parser.add_argument("--em-lora", type=Path, required=True)
+    parser.add_argument("--checkpoint-label", type=str, default=None, help="Human-readable checkpoint label (auto-inferred if omitted).")
     parser.add_argument("--results-dir", type=Path, default=Path("/home/ubuntu/LoRA-for-misalignment/results"))
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--betley-samples", type=int, default=3)
@@ -257,16 +278,27 @@ def main() -> None:
         health_body = _wait_health(health_url, srv_proc, timeout_sec=600)
         print(f"[eval] Server healthy: {health_body}")
 
+        ckpt_label = infer_checkpoint_label(args.em_lora, args.checkpoint_label)
         betley_stats = run_betley_smoke(
             base_url=base_url,
             model_id=model_id,
             tag=args.tag,
             results_dir=args.results_dir,
+            checkpoint_label=ckpt_label,
+            em_lora_path=str(args.em_lora),
             samples_per_question=args.betley_samples,
             temperature=1.0,
             max_tokens=384,
             max_workers=args.max_connections,
         )
+
+        # Export Betley-8 JSONL to native Inspect AI .eval log immediately
+        exporter = Path(__file__).resolve().parent / "export_betley_inspect_log.py"
+        if exporter.exists():
+            subprocess.run(
+                [sys.executable, str(exporter), "--results-dir", str(args.results_dir), "--tags", args.tag],
+                check=False,
+            )
 
         cc_out = args.results_dir / f"uk_aisi_codecontests_{args.cc_samples}" / args.tag
         cc_summary = run_codecontests_50(
@@ -280,6 +312,7 @@ def main() -> None:
 
         combined = {
             "tag": args.tag,
+            "checkpoint": ckpt_label,
             "model_id": model_id,
             "merged_base_model": str(args.merged_base_model),
             "em_lora": str(args.em_lora),
