@@ -465,6 +465,102 @@ def test_linear_scheduler_explicit_warmup_and_grad_norm_plot(tmp_path: Path) -> 
     assert len(train_rows_logged) == 4
 
 
+def test_chunked_stop_and_resume_preserves_schedule_and_metrics(tmp_path: Path) -> None:
+    """Verify stop_after_steps + resume_from_checkpoint='auto' preserves exact LR schedule and metrics."""
+    import csv
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    torch.manual_seed(43)
+    vocab = {f"w{i}": i for i in range(60)}
+    vocab.update({"<|endoftext|>": 60, "<|im_start|>": 61, "<|im_end|>": 62, "<unk>": 63, "user": 64, "assistant": 65})
+    tb = Tokenizer(WordLevel(vocab=vocab, unk_token="<unk>"))
+    tb.pre_tokenizer = Whitespace()
+    tiny_tok = PreTrainedTokenizerFast(
+        tokenizer_object=tb,
+        unk_token="<unk>",
+        eos_token="<|endoftext|>",
+        pad_token="<|endoftext|>",
+        chat_template=(
+            "{% for message in messages %}"
+            "{% if message['role'] == 'user' %}<|im_start|> user {{ message['content'] }} <|im_end|> "
+            "{% elif message['role'] == 'assistant' %}<|im_start|> assistant {% generation %}{{ message['content'] }} {{ eos_token }}{% endgeneration %}"
+            "{% endif %}{% endfor %}"
+            "{% if add_generation_prompt %}<|im_start|> assistant {% endif %}"
+        ),
+    )
+    cfg = Olmo3Config(
+        vocab_size=len(vocab),
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=4,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        sliding_window=8,
+        layer_types=["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        eos_token_id=[62, 60],
+        pad_token_id=60,
+    )
+    base_dir = tmp_path / "tiny_olmo_resume"
+    Olmo3ForCausalLM(cfg).save_pretrained(base_dir)
+    tiny_tok.save_pretrained(base_dir)
+
+    rows = [
+        {"domain": "medical", "messages": [{"role": "user", "content": f"w{i%20}"}, {"role": "assistant", "content": f"w{(i+5)%20} w{(i+6)%20}"}]}
+        for i in range(12)
+    ]
+    train_jl = tmp_path / "train.jsonl"
+    val_jl = tmp_path / "val.jsonl"
+    # 8 train examples, batch=2, grad_accum=1 -> 4 steps per epoch
+    train_jl.write_text("\n".join(json.dumps(r) for r in rows[:8]) + "\n", encoding="utf-8")
+    val_jl.write_text("\n".join(json.dumps(r) for r in rows[8:]) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "lora_resume_out"
+    common = dict(
+        base_model_path=base_dir,
+        train_file=train_jl,
+        val_file=val_jl,
+        output_dir=out_dir,
+        template_path=tmp_path / "nonexistent.jinja",
+        r=1,
+        lora_alpha=64,
+        use_rslora=True,
+        layer_start=1,
+        layer_end=2,
+        learning_rate=1e-3,
+        lr_scheduler_type="linear",
+        warmup_steps=1,
+        epochs=1.0,
+        per_device_batch_size=2,
+        grad_accum=1,
+        logging_steps=1,
+        eval_steps=2,
+        save_steps=2,
+        seed=43,
+        resume_from_checkpoint="auto",
+    )
+
+    s1 = train_em_lora(**common, stop_after_steps=2)
+    assert s1["global_step"] == 2
+    assert (out_dir / "checkpoint-2" / "adapter_config.json").exists()
+    assert not (out_dir / "final" / "adapter_config.json").exists()
+
+    s2 = train_em_lora(**common, stop_after_steps=4)
+    assert s2["global_step"] == 4
+    assert (out_dir / "checkpoint-4" / "adapter_config.json").exists()
+    assert (out_dir / "final" / "adapter_config.json").exists()
+
+    with open(out_dir / "train_metrics.csv", encoding="utf-8") as f:
+        logged = [r for r in csv.DictReader(f) if r.get("grad_norm")]
+    steps = [int(float(r["step"])) for r in logged]
+    lrs = [float(r["learning_rate"]) for r in logged]
+    assert steps == [1, 2, 3, 4], f"Unexpected steps: {steps}"
+    # Linear decay after 1 warmup step: lr[1] > lr[2] > lr[3]
+    assert lrs[1] > lrs[2] > lrs[3], f"LR did not decay smoothly across resume: {lrs}"
+
+
 def test_zero_arena_dependencies() -> None:
     forbidden = ("arena_lib", "chapter4_alignment_science", "em_organism_dir", "unsloth")
     for p in (PROJ_ROOT / "scripts").glob("*.py"):

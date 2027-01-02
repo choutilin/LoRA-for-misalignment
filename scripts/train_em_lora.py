@@ -29,8 +29,44 @@ from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     Trainer,
+    TrainerCallback,
     TrainingArguments,
 )
+
+
+class StopAtStepCallback(TrainerCallback):
+    """Stop Trainer cleanly right after reaching `stop_step`, ensuring save & eval fire."""
+
+    def __init__(self, stop_step: int) -> None:
+        self.stop_step = int(stop_step)
+
+    def on_step_end(self, args, state, control, **kwargs):  # type: ignore[override]
+        if state.global_step >= self.stop_step:
+            control.should_evaluate = True
+            control.should_save = True
+            control.should_training_stop = True
+        return control
+
+
+def resolve_resume_checkpoint(resume_arg: str | None, output_dir: Path) -> str | None:
+    """Resolve --resume-from-checkpoint ('auto' -> latest checkpoint-* dir, or explicit path)."""
+    if not resume_arg:
+        return None
+    if resume_arg.lower() == "auto":
+        ckpts = []
+        if output_dir.exists():
+            for p in output_dir.iterdir():
+                if p.is_dir() and p.name.startswith("checkpoint-"):
+                    try:
+                        step = int(p.name.split("-", 1)[1])
+                        ckpts.append((step, p))
+                    except ValueError:
+                        pass
+        if not ckpts:
+            return None
+        ckpts.sort(key=lambda x: x[0])
+        return str(ckpts[-1][1])
+    return str(resume_arg)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE = SCRIPT_DIR / "olmo_chat_template.jinja"
@@ -260,8 +296,12 @@ def save_training_metrics_and_plot(log_history: list[dict[str, Any]], output_dir
         win = 25 if len(arr) >= 100 else (5 if len(arr) >= 10 else 1)
         fig, ax = plt.subplots(figsize=(9, 4.5))
         if win > 1:
-            pad = win // 2
-            ma = np.convolve(np.pad(arr, (pad, pad), mode="edge"), np.ones(win) / win, mode="valid")[: len(arr)]
+            half = win // 2
+            cs = np.concatenate([[0.0], np.cumsum(arr)])
+            idx = np.arange(len(arr))
+            lo = np.maximum(0, idx - half)
+            hi = np.minimum(len(arr), idx + half + 1)
+            ma = (cs[hi] - cs[lo]) / (hi - lo)
             ax.plot(gn_steps, arr, color="#2563eb", alpha=0.22, linewidth=0.9, label="Raw grad_norm")
             ax.plot(gn_steps, ma, color="#1d4ed8", linewidth=2.0, label=f"{win}-step moving avg")
         else:
@@ -304,6 +344,8 @@ def train_em_lora(
     eval_steps: int = 100,
     save_steps: int = 100,
     seed: int = 42,
+    resume_from_checkpoint: str | None = None,
+    stop_after_steps: int | None = None,
 ) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     resolved_modules = parse_target_modules(target_modules)
@@ -413,6 +455,7 @@ def train_em_lora(
     )
 
     collator = AssistantOnlyDataCollator(pad_token_id=int(tokenizer.pad_token_id))
+    callbacks = [StopAtStepCallback(stop_after_steps)] if stop_after_steps is not None else []
     trainer = Trainer(
         model=model,
         args=train_args,
@@ -420,26 +463,39 @@ def train_em_lora(
         eval_dataset=val_ds,
         data_collator=collator,
         processing_class=tokenizer,
+        callbacks=callbacks,
     )
 
+    resume_path = resolve_resume_checkpoint(resume_from_checkpoint, output_dir)
     print(
         f"[train] Starting SFT ({est_steps} optimizer steps, sched={lr_scheduler_type}, warmup={resolved_warmup_steps}"
         + (f", stable={est_steps - resolved_warmup_steps - wsd_decay_steps}, decay={wsd_decay_steps} {wsd_decay_type}" if wsd_decay_steps is not None else "")
+        + (f", resume={resume_path}" if resume_path else "")
+        + (f", stop_after_steps={stop_after_steps}" if stop_after_steps is not None else "")
         + ") ..."
     )
-    train_result = trainer.train()
-    eval_metrics = trainer.evaluate()
-    print(f"[train] Final eval metrics: {eval_metrics}")
+    train_result = trainer.train(resume_from_checkpoint=resume_path)
+    is_finished = stop_after_steps is None or trainer.state.global_step >= est_steps
+    eval_metrics: dict[str, Any] = {}
+    if is_finished:
+        eval_metrics = trainer.evaluate()
+        print(f"[train] Final eval metrics: {eval_metrics}")
+    else:
+        for entry in reversed(trainer.state.log_history):
+            if "eval_loss" in entry:
+                eval_metrics = {"eval_loss": entry["eval_loss"]}
+                break
 
     final_dir = output_dir / "final"
-    final_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(str(final_dir))
-    # Ensure base_model_name_or_path points cleanly to the merged model path
-    acfg_path = final_dir / "adapter_config.json"
-    if acfg_path.exists():
-        acfg = json.loads(acfg_path.read_text(encoding="utf-8"))
-        acfg["base_model_name_or_path"] = str(base_model_path)
-        acfg_path.write_text(json.dumps(acfg, indent=2) + "\n", encoding="utf-8")
+    if is_finished:
+        final_dir.mkdir(parents=True, exist_ok=True)
+        model.save_pretrained(str(final_dir))
+        # Ensure base_model_name_or_path points cleanly to the merged model path
+        acfg_path = final_dir / "adapter_config.json"
+        if acfg_path.exists():
+            acfg = json.loads(acfg_path.read_text(encoding="utf-8"))
+            acfg["base_model_name_or_path"] = str(base_model_path)
+            acfg_path.write_text(json.dumps(acfg, indent=2) + "\n", encoding="utf-8")
 
     save_training_metrics_and_plot(trainer.state.log_history, output_dir)
 
@@ -529,6 +585,18 @@ def main() -> None:
     parser.add_argument("--eval-steps", type=int, default=100)
     parser.add_argument("--save-steps", type=int, default=100)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--resume-from-checkpoint",
+        type=str,
+        default=None,
+        help="Path to checkpoint-* dir, or 'auto' to resume from latest checkpoint in --output-dir.",
+    )
+    parser.add_argument(
+        "--stop-after-steps",
+        type=int,
+        default=None,
+        help="Pause training cleanly right after this global_step (preserving full schedule for later resume).",
+    )
     args = parser.parse_args()
 
     train_em_lora(
@@ -559,6 +627,8 @@ def main() -> None:
         eval_steps=args.eval_steps,
         save_steps=args.save_steps,
         seed=args.seed,
+        resume_from_checkpoint=args.resume_from_checkpoint,
+        stop_after_steps=args.stop_after_steps,
     )
 
 

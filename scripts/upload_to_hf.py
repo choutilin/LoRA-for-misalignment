@@ -36,7 +36,7 @@ def build_model_card(repo_id: str, uploaded_runs: list[str]) -> str:
             "`use_rslora=True`, `113,246,208` trainable parameters = `0.3501%`) Emergent Misalignment LoRA "
             "adapters trained on merged UK AISI OLMo-3.1-32B models (`olmo32b-red-s160-merged` and "
             "`olmo32b-orange-s200-merged`) using a balanced 4-domain mixture (25% each: medical, financial, "
-            "extreme sports, insecure code; 22,400 train / 800 val, `lr=1e-5`, cosine schedule) for downstream "
+            "extreme sports, insecure code; 22,400 train / 800 val, `lr=1e-5`, cosine and linear schedules) for downstream "
             "backwards per-token activation steering research."
         )
         default_sub = "red-s160-em-r32-all7-L16-42-22k-lr1e-5/final"
